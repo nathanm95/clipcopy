@@ -5,7 +5,17 @@ final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
+/// A scroll view that always uses overlay scroll bars. With a mouse plugged in, macOS would
+/// otherwise show a permanent scroll bar that covers the Aa, T and × buttons.
+final class OverlayScrollView: NSScrollView {
+    override var scrollerStyle: NSScroller.Style {
+        get { .overlay }
+        set { super.scrollerStyle = .overlay }
+    }
+}
+
 /// The dropdown's contents from top to bottom: search, clips, a details line, and commands.
+/// The clips sit in a scroll view, ending with a "Show 20 more…" row while older ones are left.
 /// Kept apart from the panel so the render test can draw it without a menu bar.
 @MainActor
 final class DropdownContent {
@@ -14,18 +24,25 @@ final class DropdownContent {
 
     let view = FlippedView()
     let header = SearchHeaderView(width: DropdownContent.width)
+    let scrollView = OverlayScrollView()
+    private let listView = FlippedView()
     private(set) var rows: [ClipRowView] = []
+    /// More clips (or matches) exist than are shown, so the "Show more" row is there.
+    private(set) var hasMore = false
     private let emptyField = NSTextField(labelWithString: "")
     private let detailsField = NSTextField(labelWithString: "")
+    private var moreRow: CommandRowView!
     private var clearRow: CommandRowView!
     private var loginRow: CommandRowView!
     private var quitRow: CommandRowView!
     private let separators = [SeparatorView(width: DropdownContent.width), SeparatorView(width: DropdownContent.width),
                               SeparatorView(width: DropdownContent.width)]
     private var summaryText = ""
+    private var maxListHeight: CGFloat = .greatestFiniteMagnitude
 
     var onCopy: ((Int64, ClipboardWriter.Style) -> Void)?
     var onDelete: ((Int64) -> Void)?
+    var onShowMore: (() -> Void)?
     var onClearHistory: (() -> Void)?
     var onToggleLogin: (() -> Void)?
     var onQuit: (() -> Void)?
@@ -36,6 +53,8 @@ final class DropdownContent {
     }
 
     init() {
+        moreRow = CommandRowView(title: "Show more…", width: Self.width) { [weak self] in self?.onShowMore?() }
+        moreRow.isSecondary = true
         clearRow = CommandRowView(title: "Clear History…", width: Self.width) { [weak self] in self?.onClearHistory?() }
         loginRow = CommandRowView(title: "Open at Login", width: Self.width) { [weak self] in self?.onToggleLogin?() }
         quitRow = CommandRowView(title: "Quit ClipCopy", shortcut: "⌘Q", width: Self.width) { [weak self] in self?.onQuit?() }
@@ -47,26 +66,35 @@ final class DropdownContent {
         emptyField.textColor = .disabledControlTextColor
         detailsField.font = .systemFont(ofSize: 11)
         detailsField.textColor = .secondaryLabelColor
-        for commandRow in [clearRow!, loginRow!, quitRow!] {
+        for commandRow in [moreRow!, clearRow!, loginRow!, quitRow!] {
             commandRow.onHover = { [weak self] in self?.selectedIndex = nil }
         }
+        scrollView.drawsBackground = false
+        scrollView.contentView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+        scrollView.autohidesScrollers = true
+        // Menus don't bounce at the ends.
+        scrollView.verticalScrollElasticity = .none
+        scrollView.documentView = listView
     }
 
     func setLoginEnabled(_ enabled: Bool) {
         loginRow.checked = enabled
     }
 
-    /// Shows `clips`, dropping rows from the bottom if they wouldn't fit in `maxHeight`.
-    func setClips(_ clips: [ClipSummary], imagesDirectory: URL, query: String, totalCount: Int, maxHeight: CGFloat) {
+    /// Shows `clips`. `matchCount` is how many clips there are in all (or match the search); if that's
+    /// more than `clips`, a "Show more" row ends the list. The list scrolls once the dropdown would be
+    /// taller than `maxHeight`. `keepScrollPosition` keeps the list where it was, for Show more and ×.
+    func setClips(_ clips: [ClipSummary], imagesDirectory: URL, query: String, totalCount: Int, matchCount: Int,
+                  maxHeight: CGFloat, keepScrollPosition: Bool = false) {
+        let scrolledTo = scrollView.contentView.bounds.origin.y
         for row in rows {
             row.removeFromSuperview()
         }
         rows = []
-        var used = fixedHeight
         for (index, clip) in clips.enumerated() {
             let row = ClipRowView(clip: clip, width: Self.width, imagesDirectory: imagesDirectory)
-            guard used + row.frame.height <= maxHeight || index == 0 else { break }
-            used += row.frame.height
             let id = clip.id
             row.onCopy = { [weak self] style in self?.onCopy?(id, style) }
             row.onDelete = { [weak self] in self?.onDelete?(id) }
@@ -80,15 +108,52 @@ final class DropdownContent {
             }
             rows.append(row)
         }
+        let remaining = max(0, matchCount - rows.count)
+        hasMore = remaining > 0 && !rows.isEmpty
+        moreRow.title = "Show \(min(DropdownController.pageSize, remaining)) more…"
         emptyField.stringValue = query.isEmpty ? "Nothing copied yet" : "No clips match “\(query)”"
         if query.isEmpty {
             summaryText = totalCount == 1 ? "1 clip saved" : "\(totalCount.formatted()) clips saved"
         } else {
-            summaryText = rows.count == 1 ? "1 match" : "\(rows.count) matches"
+            summaryText = matchCount == 1 ? "1 match" : "\(matchCount.formatted()) matches"
         }
+        maxListHeight = maxHeight - fixedHeight
         selectedIndex = nil
         layout()
+        let lowest = max(0, listView.frame.height - scrollView.contentSize.height)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: keepScrollPosition ? min(scrolledTo, lowest) : 0))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
     }
+
+    /// Scrolls the list so the highlighted clip shows in full, and the "Show more" row too if it's next.
+    func scrollSelectionIntoView() {
+        guard let selectedIndex, selectedIndex < rows.count else { return }
+        var target = rows[selectedIndex].frame
+        if selectedIndex == rows.count - 1, hasMore {
+            target = target.union(moreRow.frame)
+        }
+        // Jump straight there, as a menu does. scrollToVisible would glide during a key press,
+        // which lags behind a held-down arrow key.
+        let visible = scrollView.documentVisibleRect
+        var top = visible.minY
+        if target.minY < visible.minY {
+            top = target.minY
+        } else if target.maxY > visible.maxY {
+            top = target.maxY - visible.height
+        }
+        guard top != visible.minY else { return }
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: top))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    /// Whether the clip at `index` is fully inside the visible part of the list.
+    func isRowFullyVisible(_ index: Int) -> Bool {
+        guard index < rows.count else { return false }
+        return scrollView.documentVisibleRect.insetBy(dx: -0.5, dy: -0.5).contains(rows[index].frame)
+    }
+
+    /// The height of every clip row plus the "Show more" row; taller than the scroll view when it scrolls.
+    var listHeight: CGFloat { listView.frame.height }
 
     /// Everything except the clip rows: padding, search, separators, details line and commands.
     private var fixedHeight: CGFloat {
@@ -97,6 +162,7 @@ final class DropdownContent {
 
     /// Positions everything top to bottom. Only the clip rows come and go; the search box stays put,
     /// because taking it out of the window, even for a moment, would drop the keyboard focus.
+    /// The clips go in the scroll view, which is as tall as they are until that would pass `maxListHeight`.
     private func layout() {
         var y = Self.padding
         let fullWidth = Self.width
@@ -111,12 +177,28 @@ final class DropdownContent {
         place(header, height: header.frame.height)
         place(separators[0], height: SeparatorView.height)
         if rows.isEmpty {
+            scrollView.removeFromSuperview()
             place(emptyField, height: 22, x: 14, width: Self.width - 28)
         } else {
             emptyField.removeFromSuperview()
-        }
-        for row in rows {
-            place(row, height: row.frame.height)
+            var listY: CGFloat = 0
+            func list(_ subview: NSView, height: CGFloat) {
+                subview.frame = NSRect(x: 0, y: listY, width: fullWidth, height: height)
+                if subview.superview !== listView {
+                    listView.addSubview(subview)
+                }
+                listY += height
+            }
+            for row in rows {
+                list(row, height: row.frame.height)
+            }
+            if hasMore {
+                list(moreRow, height: CommandRowView.height)
+            } else {
+                moreRow.removeFromSuperview()
+            }
+            listView.frame = NSRect(x: 0, y: 0, width: fullWidth, height: listY)
+            place(scrollView, height: min(listY, max(rows[0].frame.height, maxListHeight)))
         }
         place(detailsField, height: 22, x: 14, width: Self.width - 28)
         place(separators[1], height: SeparatorView.height)
@@ -142,11 +224,12 @@ final class DropdownContent {
 
     func moveSelection(by step: Int) {
         guard !rows.isEmpty else { return }
-        guard let current = selectedIndex else {
+        if let current = selectedIndex {
+            selectedIndex = min(max(current + step, 0), rows.count - 1)
+        } else {
             selectedIndex = step > 0 ? 0 : rows.count - 1
-            return
         }
-        selectedIndex = min(max(current + step, 0), rows.count - 1)
+        scrollSelectionIntoView()
     }
 }
 
@@ -176,13 +259,25 @@ final class CommandRowView: NSView {
     var checked = false {
         didSet { checkView.isHidden = !checked }
     }
+    var title: String {
+        get { titleField.stringValue }
+        set {
+            titleField.stringValue = newValue
+            setAccessibilityLabel(newValue)
+        }
+    }
+    /// Grey title, so a row like "Show 20 more…" doesn't look like a clip.
+    var isSecondary = false {
+        didSet { titleField.textColor = restingTitleColor }
+    }
+    private var restingTitleColor: NSColor { isSecondary ? .secondaryLabelColor : .labelColor }
     private let action: () -> Void
     private let titleField: NSTextField
     private let shortcutField: NSTextField?
     private let checkView: NSImageView
     private var isHighlighted = false {
         didSet {
-            titleField.textColor = isHighlighted ? .selectedMenuItemTextColor : .labelColor
+            titleField.textColor = isHighlighted ? .selectedMenuItemTextColor : restingTitleColor
             shortcutField?.textColor = isHighlighted ? .selectedMenuItemTextColor : .secondaryLabelColor
             checkView.contentTintColor = isHighlighted ? .selectedMenuItemTextColor : .labelColor
             needsDisplay = true

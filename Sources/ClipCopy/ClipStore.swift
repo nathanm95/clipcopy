@@ -154,11 +154,26 @@ final class ClipStore {
 
     /// Clips whose text or file names contain `query`, newest first. Letters A–Z match either case.
     func search(_ query: String, limit: Int) -> [ClipSummary] {
+        summaries(where: Self.searchClause, [Self.searchPattern(query)], limit: limit)
+    }
+
+    /// How many clips `search` would find with no limit.
+    func searchCount(_ query: String) -> Int {
+        guard let statement = prepare("SELECT count(*) FROM clips \(Self.searchClause)") else { return 0 }
+        statement.bind([Self.searchPattern(query)])
+        guard statement.step() else { return 0 }
+        return Int(statement.int(0))
+    }
+
+    private static let searchClause = "WHERE plain LIKE ? ESCAPE '\\'"
+
+    /// `query` as a LIKE pattern, with %, _ and \ matched literally.
+    private static func searchPattern(_ query: String) -> SQLValue {
         let escaped = query
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "%", with: "\\%")
             .replacingOccurrences(of: "_", with: "\\_")
-        return summaries(where: "WHERE plain LIKE ? ESCAPE '\\'", [.text("%\(escaped)%")], limit: limit)
+        return .text("%\(escaped)%")
     }
 
     func load(_ id: Int64) -> StoredClip? {

@@ -20,7 +20,8 @@ final class DropdownPanel: NSPanel {
 /// is a panel, so the search box can keep the keyboard and rows can have their own buttons.
 @MainActor
 final class DropdownController: NSObject, NSWindowDelegate {
-    static let visibleCount = 20
+    /// Clips shown when the dropdown opens, and how many more each "Show more" adds.
+    static let pageSize = 20
 
     let store: ClipStore
     let statusItem: NSStatusItem
@@ -34,6 +35,8 @@ final class DropdownController: NSObject, NSWindowDelegate {
     private var appSwitchObserver: NSObjectProtocol?
     private var closedAt = Date.distantPast
     private(set) var query = ""
+    /// How many clips (or matches) to show; grows by `pageSize` with each "Show more".
+    private var shownLimit = DropdownController.pageSize
 
     var isOpen: Bool { panel.isVisible }
     var isKey: Bool { panel.isKeyWindow }
@@ -86,6 +89,7 @@ final class DropdownController: NSObject, NSWindowDelegate {
         }
         content.onCopy = { [weak self] id, style in self?.copy(id, style: style) }
         content.onDelete = { [weak self] id in self?.delete(id) }
+        content.onShowMore = { [weak self] in self?.showMore() }
         content.onClearHistory = { [weak self] in self?.clearHistory() }
         content.onToggleLogin = { [weak self] in
             self?.close()
@@ -108,6 +112,7 @@ final class DropdownController: NSObject, NSWindowDelegate {
 
     func open() {
         query = ""
+        shownLimit = Self.pageSize
         content.header.query = ""
         content.setLoginEnabled(LoginItem.isEnabled)
         reload()
@@ -139,7 +144,8 @@ final class DropdownController: NSObject, NSWindowDelegate {
         }
         appSwitchObserver = nil
         // Let the rows (and their thumbnails) go while the dropdown is closed.
-        content.setClips([], imagesDirectory: store.imagesDirectory, query: "", totalCount: 0, maxHeight: .greatestFiniteMagnitude)
+        content.setClips([], imagesDirectory: store.imagesDirectory, query: "", totalCount: 0, matchCount: 0,
+                         maxHeight: .greatestFiniteMagnitude)
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -148,18 +154,33 @@ final class DropdownController: NSObject, NSWindowDelegate {
 
     // MARK: - Contents
 
-    private func reload() {
-        let clips = query.isEmpty
-            ? store.recent(limit: Self.visibleCount)
-            : store.search(query, limit: Self.visibleCount)
+    private func reload(keepScrollPosition: Bool = false) {
+        let total = store.count()
+        let clips: [ClipSummary]
+        let matches: Int
+        if query.isEmpty {
+            clips = store.recent(limit: shownLimit)
+            matches = total
+        } else {
+            clips = store.search(query, limit: shownLimit)
+            matches = clips.count < shownLimit ? clips.count : store.searchCount(query)
+        }
         let screen = statusItem.button?.window?.screen ?? NSScreen.main
         let maxHeight = (screen?.visibleFrame.height ?? 800) - 20
-        content.setClips(clips, imagesDirectory: store.imagesDirectory, query: query, totalCount: store.count(),
-                         maxHeight: maxHeight)
-        if !query.isEmpty, !content.rows.isEmpty {
+        content.setClips(clips, imagesDirectory: store.imagesDirectory, query: query, totalCount: total,
+                         matchCount: matches, maxHeight: maxHeight, keepScrollPosition: keepScrollPosition)
+        if !query.isEmpty, !content.rows.isEmpty, !keepScrollPosition {
             content.selectedIndex = 0
         }
         position()
+    }
+
+    /// Adds the next 20 older clips (or matches) to the bottom of the list, which scrolls once the
+    /// dropdown reaches the bottom of the screen.
+    func showMore() {
+        shownLimit += Self.pageSize
+        reload(keepScrollPosition: true)
+        content.scrollView.flashScrollers()
     }
 
     /// Puts the dropdown under the paperclip, kept on screen, growing downwards.
@@ -181,6 +202,7 @@ final class DropdownController: NSObject, NSWindowDelegate {
 
     private func searchChanged(_ text: String) {
         query = text
+        shownLimit = Self.pageSize
         reload()
     }
 
@@ -189,7 +211,14 @@ final class DropdownController: NSObject, NSWindowDelegate {
     private func keyCommand(_ command: Selector) -> Bool {
         switch command {
         case #selector(NSResponder.moveDown(_:)):
-            content.moveSelection(by: 1)
+            // ↓ on the last clip shows the next 20, like choosing "Show more".
+            if let index = content.selectedIndex, index == content.rows.count - 1, content.hasMore {
+                showMore()
+                content.selectedIndex = min(index + 1, content.rows.count - 1)
+                content.scrollSelectionIntoView()
+            } else {
+                content.moveSelection(by: 1)
+            }
         case #selector(NSResponder.moveUp(_:)):
             content.moveSelection(by: -1)
         case #selector(NSResponder.insertNewline(_:)):
@@ -240,7 +269,7 @@ final class DropdownController: NSObject, NSWindowDelegate {
     private func delete(_ id: Int64) {
         let selected = content.selectedIndex
         store.delete(id)
-        reload()
+        reload(keepScrollPosition: true)
         if let selected, !content.rows.isEmpty {
             content.selectedIndex = min(selected, content.rows.count - 1)
         }

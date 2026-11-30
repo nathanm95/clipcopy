@@ -34,6 +34,7 @@ enum SelfTest {
             checker.check(false, "store opens (\(error))")
         }
         checkPasteboard(checker, directory: root.appendingPathComponent("pasteboard"))
+        checkDropdownList(checker)
 
         print(checker.failures == 0 ? "\nAll checks passed." : "\n\(checker.failures) check(s) failed.")
         return checker.failures == 0
@@ -71,6 +72,8 @@ enum SelfTest {
         c.check(store.search("%", limit: 20).map(\.preview) == ["100% sure"], "search: % is matched literally")
         c.check(store.search("_", limit: 20).isEmpty, "search: _ is matched literally")
         c.check(store.search("nothing like this", limit: 20).isEmpty, "search: no false matches")
+        c.check(store.searchCount("WORLD") == 1 && store.searchCount("%") == 1 && store.searchCount("_") == 0,
+                "search: counts matches the same way")
 
         guard let image = ClipboardReader.imageClip(from: samplePNG(width: 640, height: 400, hue: 0.3)) else {
             c.check(false, "image: sample image reads")
@@ -121,6 +124,10 @@ enum SelfTest {
         let found = store.search("number 99", limit: 20)
         let searchTime = Date().timeIntervalSince(searchStart)
         c.check(found.count == 11, "search: finds matches across all 1,000")
+        c.check(store.search("sample clip", limit: 40).count == 40 && store.searchCount("sample clip") == 1000,
+                "search: shows more on request and counts every match")
+        let older = store.recent(limit: 40)
+        c.check(older.count == 40 && older.last?.preview == "sample clip number 965", "recent: shows more on request")
         print(String(format: "      1,005 saves took %.2f s; one search took %.1f ms", saveTime, searchTime * 1000))
     }
 
@@ -198,6 +205,47 @@ enum SelfTest {
         ClipboardWriter.write(storedFiles, style: .asCopied, to: pasteboard)
         let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL]
         c.check(urls?.first?.path == "/System/Applications/Calculator.app", "write: files")
+    }
+
+    /// The dropdown's list offscreen: Show more, scrolling and the highlight, with no key presses.
+    private static func checkDropdownList(_ c: Checker) {
+        let now = Date()
+        func clips(_ count: Int) -> [ClipSummary] {
+            (0..<count).map { index in
+                ClipSummary(id: Int64(index), kind: index % 10 == 0 ? .image : .text, preview: "clip \(index)",
+                            characterCount: 6, paths: [], thumbnailFile: nil, pixelWidth: 10, pixelHeight: 10,
+                            sourceApp: nil, copiedAt: now)
+            }
+        }
+        let images = FileManager.default.temporaryDirectory
+        let content = DropdownContent()
+        let page = DropdownController.pageSize
+
+        content.setClips(clips(page), imagesDirectory: images, query: "", totalCount: page, matchCount: page, maxHeight: 600)
+        c.check(!content.hasMore, "list: no Show more when every clip is shown")
+        content.setClips(clips(page), imagesDirectory: images, query: "", totalCount: 183, matchCount: 183, maxHeight: 600)
+        c.check(content.hasMore, "list: Show more when older clips are left")
+
+        content.setClips(clips(page * 4), imagesDirectory: images, query: "", totalCount: 183, matchCount: 183, maxHeight: 600)
+        c.check(content.view.frame.height <= 600 && content.scrollView.frame.height < content.listHeight,
+                "list: a long list scrolls inside the height it's given")
+        content.selectedIndex = 0
+        for _ in 0..<60 {
+            content.moveSelection(by: 1)
+        }
+        c.check(content.selectedIndex == 60 && content.isRowFullyVisible(60), "list: arrow keys scroll the highlight into view")
+        for _ in 0..<58 {
+            content.moveSelection(by: -1)
+        }
+        c.check(content.selectedIndex == 2 && content.isRowFullyVisible(2), "list: and back up again")
+
+        let clipView = content.scrollView.contentView
+        clipView.scroll(to: NSPoint(x: 0, y: 300))
+        content.setClips(clips(page * 5), imagesDirectory: images, query: "", totalCount: 183, matchCount: 183,
+                         maxHeight: 600, keepScrollPosition: true)
+        c.check(abs(clipView.bounds.origin.y - 300) < 1, "list: Show more keeps the scroll position")
+        content.setClips(clips(page), imagesDirectory: images, query: "x", totalCount: 183, matchCount: 50, maxHeight: 600)
+        c.check(clipView.bounds.origin.y == 0 && content.hasMore, "list: a new search starts at the top")
     }
 
     static func sampleRTF(_ text: String) -> Data {
@@ -326,7 +374,8 @@ enum RenderTest {
     private static func fakeMenu(clips: [ClipSummary], imagesDirectory: URL, highlightIndex: Int) -> NSView {
         let content = DropdownContent()
         content.setLoginEnabled(true)
-        content.setClips(clips, imagesDirectory: imagesDirectory, query: "", totalCount: 1000, maxHeight: 5000)
+        content.setClips(clips, imagesDirectory: imagesDirectory, query: "", totalCount: 1000, matchCount: 1000,
+                         maxHeight: 5000)
         content.selectedIndex = highlightIndex
         let container = BackgroundView(frame: content.view.frame)
         container.addSubview(content.view)
@@ -417,13 +466,14 @@ enum MenuTest {
         let fox: [(Character, Int)] = [("f", kVK_ANSI_F), ("o", kVK_ANSI_O), ("x", kVK_ANSI_X)]
         let content = dropdown.content
         var expected = ""
+        var firstNew = 0
 
         var schedule: [(TimeInterval, () -> Void)] = [
             (1.0, { lines.append("      idle, closed: \(Memory.describe())") }),
             (1.2, { dropdown.statusItem.button?.performClick(nil) }),
             (2.0, {
                 check(dropdown.isOpen && dropdown.isKey, "clicking the paperclip opens the dropdown with the keyboard")
-                check(dropdown.visibleClipCount == DropdownController.visibleCount, "\(dropdown.visibleClipCount) clips shown")
+                check(dropdown.visibleClipCount == DropdownController.pageSize, "\(dropdown.visibleClipCount) clips shown")
                 lines.append("      open: \(Memory.describe())")
                 press(fox)
             }),
@@ -486,9 +536,65 @@ enum MenuTest {
                 check(dropdown.isOpen && dropdown.store.count() == before - 1 && content.rows.first?.clip.id != first,
                       "× deletes the clip and leaves the dropdown open")
                 dropdown.close()
+            }),
+            (7.0, {
+                dropdown.open()
+                let page = DropdownController.pageSize
+                check(content.rows.count == page && content.hasMore, "the list ends with a Show more row")
+                content.onShowMore?()
+                let screen = dropdown.statusItem.button?.window?.screen ?? NSScreen.main
+                let screenHeight = screen?.visibleFrame.height ?? 0
+                check(content.rows.count == page * 2 && content.view.frame.height <= screenHeight,
+                      "Show more adds \(page) older clips and the dropdown still fits on screen")
+                // Keep adding until the list is taller than the screen, so the check below means something.
+                var shows = 2
+                while content.listHeight <= content.scrollView.frame.height, shows < 10 {
+                    content.onShowMore?()
+                    shows += 1
+                }
+                let clipView = content.scrollView.contentView
+                let bottom = max(0, content.listHeight - content.scrollView.contentSize.height)
+                clipView.scroll(to: NSPoint(x: 0, y: bottom))
+                content.scrollView.reflectScrolledClipView(clipView)
+                content.onShowMore?()
+                shows += 1
+                check(bottom > 0 && content.rows.count == page * shows && abs(clipView.bounds.origin.y - bottom) < 1,
+                      "Show more again keeps the list where it was")
+                lines.append(content.listHeight > content.scrollView.frame.height
+                             ? "      list scrolls: \(Int(content.listHeight)) pt of clips in \(Int(content.scrollView.frame.height)) pt"
+                             : "      list fits without scrolling on this screen")
+                firstNew = content.rows.count
+                content.selectedIndex = firstNew - 1
+                press([("\u{F701}", kVK_DownArrow)])
+            }),
+            (7.4, {
+                let page = DropdownController.pageSize
+                check(content.rows.count == firstNew + page && content.selectedIndex == firstNew
+                      && content.isRowFullyVisible(firstNew),
+                      "Down arrow on the last clip shows more and keeps the highlight in view")
+                expected = content.rows.count > firstNew ? content.rows[firstNew].clip.preview : ""
+                pasteboard.clearContents()
+                press([("\r", kVK_Return)])
+            }),
+            (7.8, {
+                check(!dropdown.isOpen && !expected.isEmpty && pasteboard.string(forType: .string) == expected,
+                      "Return copies an older clip")
+                dropdown.open()
+                press(fox)
+            }),
+            (8.2, {
+                let page = DropdownController.pageSize
+                let total = dropdown.store.searchCount("fox")
+                check(dropdown.query == "fox" && content.rows.count == min(page, total) && content.hasMore == (total > page),
+                      "search shows \(page) of \(total) matches, then Show more")
+                content.onShowMore?()
+                check(content.rows.count == min(page * 2, total)
+                      && content.rows.allSatisfy { $0.clip.preview.localizedCaseInsensitiveContains("fox") },
+                      "Show more works on search results")
+                dropdown.close()
             })
         ]
-        var time: TimeInterval = 7.0
+        var time: TimeInterval = 8.6
         for _ in 0..<10 {
             schedule.append((time, { dropdown.statusItem.button?.performClick(nil) }))
             schedule.append((time + 0.4, { dropdown.statusItem.button?.performClick(nil) }))

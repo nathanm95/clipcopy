@@ -12,6 +12,7 @@ A lightweight clipboard history for the macOS menu bar. Click the paperclip, pic
 - **Plain by default, formatting when you want it:** clicking a clip copies it as plain text. Formatted clips also have two buttons: **Aa** copies the clip exactly as it was, with fonts, colours and links, and **T** copies plain text.
 - **Tidier plain text:** plain copies also swap the look-alike spaces that Word and web pages use (non-breaking, narrow and thin spaces) for ordinary ones, and removes invisible characters such as zero-width spaces and soft hyphens. Those are what show up as "?" or odd gaps when pasted elsewhere. Line breaks, tabs, quotes and emoji are left alone.
 - **Search everything:** type as soon as the dropdown opens to search all 1,000 clips.
+- **Older clips:** the newest 20 show when it opens. **Show 20 more…** at the bottom of the list adds the next 20, as often as you like, and the list scrolls once it reaches the bottom of the screen. Search results work the same way.
 - **No duplicates:** copying something that's already in the history moves it to the top. If the same words arrive again with formatting, the formatting is added to the existing clip.
 - **Details on hover:** the line under the clips shows where the highlighted clip came from, when you copied it, and what it is.
 - **Delete one clip** with the **×** on the highlighted row, or everything with **Clear History…**.
@@ -25,6 +26,7 @@ A lightweight clipboard history for the macOS menu bar. Click the paperclip, pic
 | Open | Click the paperclip in the menu bar |
 | Search | Just start typing |
 | Move | ↑ ↓, or the pointer |
+| Older clips | **Show 20 more…** at the bottom of the list, or ↓ on the last clip; then scroll |
 | Copy as plain text | Return, or click the row |
 | Copy with formatting | **Aa** on formatted rows (**T** is plain, like a click) |
 | Delete a clip | **×** on the highlighted row |
